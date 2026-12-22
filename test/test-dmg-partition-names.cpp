@@ -268,6 +268,48 @@ static int checkGPTFallback()
 	return failures;
 }
 
+static Blkx hfsEntry(int id, uint64_t firstSector, int partition, char fill, size_t sectors = 8)
+{
+	return { id, firstSector, std::vector<uint8_t>(sectors * 512, fill),
+		"<key>Name</key><string>disk image (Apple_HFS : " + std::to_string(partition) + ")</string>" };
+}
+
+// Each partition must read the data of its own blkx entry; the entry of partition n is filled with 'A' + n
+static int checkOwnTable(const char* what, const std::vector<Blkx>& entries, const std::vector<int>& wanted)
+{
+	const std::vector<uint8_t> file = makeUDIF(entries);
+	DMGDisk disk(std::make_shared<MemoryReader>(file.data(), file.size()));
+	for (size_t i = 0; i < wanted.size(); i++)
+	{
+		std::string got = "nothing";
+		try
+		{
+			char byte = 0;
+			if (disk.readerForPartition(wanted[i])->read(&byte, 1, 0) == 1)
+				got = std::string(1, byte);
+		}
+		catch (const std::exception& e)
+		{
+			got = e.what();
+		}
+		if (got != std::string(1, char('A' + wanted[i])) || disk.partitions().at(wanted[i]).size == 0)
+		{
+			fprintf(stderr, "FAIL %s: partition %d reads \"%s\", size %llu\n", what, wanted[i], got.c_str(),
+				(unsigned long long) disk.partitions().at(wanted[i]).size);
+			return 1;
+		}
+	}
+	printf("ok %s\n", what);
+	return 0;
+}
+
+static int checkPartitionTables()
+{
+	return checkOwnTable("entries out of ID order", { hfsEntry(1, 8, 0, 'A'), hfsEntry(0, 0, 1, 'B') }, { 0, 1 })
+		+ checkOwnTable("IDs with a gap", { hfsEntry(0, 0, 0, 'A'), hfsEntry(2, 8, 1, 'B') }, { 0, 1 })
+		+ checkOwnTable("an empty entry at the same start sector", { hfsEntry(0, 0, 0, 'A', 0), hfsEntry(1, 0, 1, 'B') }, { 1 });
+}
+
 int main()
 {
 	// keep the "ok" lines when a sanitizer aborts the program
@@ -302,6 +344,7 @@ int main()
 	failures += checkAPFSPartitionType();
 	failures += checkPartitionTableReads();
 	failures += checkGPTFallback();
+	failures += checkPartitionTables();
 
 	return failures ? 1 : 0;
 }

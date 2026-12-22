@@ -107,6 +107,9 @@ void DMGDisk::loadKoly(const UDIFResourceFile& koly)
 //#endif
 }
 
+// relative to a blkx entry
+static const char entryData[] = "string(key[text()='Data']/following-sibling::data)";
+
 bool DMGDisk::loadPartitionElements(xmlXPathContextPtr xpathContext, xmlNodeSetPtr nodes)
 {
 	for (int i = 0; i < nodes->nodeNr; i++)
@@ -135,7 +138,8 @@ bool DMGDisk::loadPartitionElements(xmlXPathContextPtr xpathContext, xmlNodeSetP
 			throw io_error("Invalid XML data, partition Name key not found");
 		}
 
-		if (BLKXTable* table = loadBLKXTableForPartition(i))
+		// the entry's own table: IDs need not follow the order of the entries
+		if (BLKXTable* table = loadBLKXTable(entryData, nodes->nodeTab[i]))
 		{
 			part.offset = be(table->firstSectorNumber) * 512;
 			part.size = be(table->sectorCount) * 512;
@@ -147,6 +151,7 @@ bool DMGDisk::loadPartitionElements(xmlXPathContextPtr xpathContext, xmlNodeSetP
 		if (!parsed && m_partitions.empty())
 			return false;
 		m_partitions.push_back(part);
+		m_entries.push_back(nodes->nodeTab[i]);
 	}
 	
 	return true;
@@ -183,16 +188,21 @@ bool DMGDisk::parseNameAndType(const std::string& nameAndType, std::string& name
 
 BLKXTable* DMGDisk::loadBLKXTableForPartition(int index)
 {
-	xmlXPathContextPtr xpathContext;
-	xmlXPathObjectPtr xpathObj;
 	char expr[300];
-	BLKXTable* rv = nullptr;
 
 	sprintf(expr, "string(/plist/dict/key[text()='resource-fork']/following-sibling::dict[1]/key[text()='blkx']"
 		"/following-sibling::array[1]/dict[key[text()='ID']/following-sibling::string[text() = %d]]/key[text()='Data']/following-sibling::data)", index);
 
-	xpathContext = xmlXPathNewContext(m_kolyXML);
-	xpathObj = xmlXPathEvalExpression((const xmlChar*) expr, xpathContext);
+	return loadBLKXTable(expr, nullptr);
+}
+
+BLKXTable* DMGDisk::loadBLKXTable(const char* expr, xmlNodePtr node)
+{
+	BLKXTable* rv = nullptr;
+	xmlXPathContextPtr xpathContext = xmlXPathNewContext(m_kolyXML);
+	if (node)
+		xpathContext->node = node;
+	xmlXPathObjectPtr xpathObj = xmlXPathEvalExpression((const xmlChar*) expr, xpathContext);
 
 	if (xpathObj && xpathObj->stringval && *xpathObj->stringval)
 	{
@@ -280,6 +290,14 @@ bool DMGDisk::base64Decode(const std::string& input, std::vector<uint8_t>& outpu
 
 std::shared_ptr<Reader> DMGDisk::readerForPartition(int index)
 {
+	if (!m_entries.empty())
+	{
+		if (BLKXTable* table = loadBLKXTable(entryData, m_entries.at(index)))
+			return cachedReader(table, index);
+		throw io_error("No usable partition data in the image");
+	}
+
+	// The partitions come from the map in the image: find the table which starts where the partition does.
 	// Partition data tables are numbered from -1 up; a damaged image may lack the one asked for.
 	const int lastTableID = int(m_partitions.size()) + 256;
 
@@ -291,32 +309,26 @@ std::shared_ptr<Reader> DMGDisk::readerForPartition(int index)
 			continue;
 		
 		if (be(table->firstSectorNumber)*512 == m_partitions[index].offset)
-		{
-			std::stringstream partName;
-			uint64_t l = m_reader->length();
-			uint32_t data_offset = be(m_udif.fUDIFDataForkOffset);
-
-			partName << "part-" << index;
-
-			if (data_offset) {
-				std::shared_ptr<Reader> r(new SubReader(m_reader,
-					data_offset,
-					m_reader->length() - data_offset));
-
-				return std::shared_ptr<Reader>(
-						new CachedReader(std::shared_ptr<Reader>(new DMGPartition(r, table)), &m_zone, partName.str())
-						);
-			} else {
-				return std::shared_ptr<Reader>(
-						new CachedReader(std::shared_ptr<Reader>(new DMGPartition(m_reader, table)), &m_zone, partName.str())
-						);
-			}
-		}
+			return cachedReader(table, index);
 		
-		operator delete(table); // allocated with operator new(size) in loadBLKXTableForPartition
+		operator delete(table); // allocated with operator new(size) in loadBLKXTable
 	}
 
 	throw io_error("No usable partition data in the image");
+}
+
+// Takes over the table
+std::shared_ptr<Reader> DMGDisk::cachedReader(BLKXTable* table, int index)
+{
+	std::stringstream partName;
+	std::shared_ptr<Reader> data = m_reader;
+	const uint32_t data_offset = be(m_udif.fUDIFDataForkOffset);
+
+	partName << "part-" << index;
+	if (data_offset)
+		data.reset(new SubReader(m_reader, data_offset, m_reader->length() - data_offset));
+
+	return std::make_shared<CachedReader>(std::make_shared<DMGPartition>(data, table), &m_zone, partName.str());
 }
 
 std::shared_ptr<Reader> DMGDisk::readerForDiskStart()

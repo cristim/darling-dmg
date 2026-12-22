@@ -30,10 +30,14 @@ private:
 	static bool parseNameAndType(const std::string& nameAndType, std::string& name, std::string& type);
 	static bool base64Decode(const std::string& input, std::vector<uint8_t>& output);
 	BLKXTable* loadBLKXTableForPartition(int index);
+	BLKXTable* loadBLKXTable(const char* expr, xmlNodePtr node);
+	std::shared_ptr<Reader> cachedReader(BLKXTable* table, int index);
 	std::shared_ptr<Reader> readerForKolyBlock(int index);
 private:
 	std::shared_ptr<Reader> m_reader;
 	std::vector<Partition> m_partitions;
+	// The blkx entry of each partition; empty if the partitions come from the map stored in the image
+	std::vector<xmlNodePtr> m_entries;
 	UDIFResourceFile m_udif;
 	xmlDocPtr m_kolyXML;
 	CacheZone m_zone;
